@@ -439,9 +439,7 @@ void TMC2209_Enable(TMC2209_t *driver) {
   * @retval None
   */
 void TMC2209_Disable(TMC2209_t *driver) {
-    if (driver->step_timer != NULL) {
-        HAL_TIM_PWM_Stop(driver->step_timer, driver->step_channel);
-    }
+    TMC2209_Stop(driver);
     HAL_GPIO_WritePin(driver->enn_port, driver->enn_pin, GPIO_PIN_SET);
     driver->is_enabled = false;
 }
@@ -449,10 +447,14 @@ void TMC2209_Disable(TMC2209_t *driver) {
 /**
   * @brief  Stops motor step generation.
   * @param  driver TMC2209 driver instance.
+  * @note   Clears the remaining step count so a new command can be started.
   * @retval None
   */
 void TMC2209_Stop(TMC2209_t *driver) {
-    HAL_TIM_PWM_Stop(driver->step_timer, driver->step_channel);
+    if (driver->step_timer != NULL) {
+        HAL_TIM_PWM_Stop_IT(driver->step_timer, driver->step_channel);
+    }
+    driver->step_remaining = 0U;
 }
 /**
   * @brief  Sets the motor direction.
@@ -478,6 +480,10 @@ void TMC2209_Set_Direction(TMC2209_t *driver, int8_t dir) {
   */
 void TMC2209_Set_Step(TMC2209_t *driver, uint32_t steps) {
 
+    if (steps == 0U) {
+        return;
+    }
+
     if (driver->is_enabled == false)
         TMC2209_Enable(driver);
 
@@ -501,6 +507,10 @@ void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
         return;
 
     TMC2209_t *driver = tmc2209_driver;
+
+    if (driver->step_remaining == 0U) {
+        return;
+    }
 
     driver->step_remaining--;
 
