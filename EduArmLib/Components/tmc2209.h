@@ -68,6 +68,7 @@ CH Polarity                                      : High
 #define TMC2209_REG_CHOPCONF   0x6C // Chopper and driver configuration
 
 #define GEAR_REDUCER 30
+#define TMC2209_MICROSTEPS_PER_FULL_STEP 256U
 #define TMC2209_TIMER_TICK_HZ   1000000
 #define TMC2209_STEP_FREQ_MIN   16  
 #define TMC2209_STEP_FREQ_MAX   30000

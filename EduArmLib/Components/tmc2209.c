@@ -294,8 +294,8 @@ bool TMC2209_Configure(
     // Bit 28: 1 = Interpolate to 256 microsteps for smooth operation
     chopconf_value |= (1 << 28);
 
-    // Bits 27..24: MRES = 4 → 1/16 microstep
-    uint8_t mres = 4;
+    // Bits 27..24: MRES = 0 → 1/256 microstep
+    uint8_t mres = 0U;
     chopconf_value &= ~((uint32_t)0xF << 24);
     chopconf_value |= ((uint32_t)mres  << 24);
 

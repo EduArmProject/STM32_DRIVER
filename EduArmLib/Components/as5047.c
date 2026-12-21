@@ -193,6 +193,8 @@ bool AS5047_Diagnostic(AS5047_t *encoder)
     if (encoder->mag_too_low || encoder->mag_too_high ||
         encoder->cordic_overflow || !encoder->offset_comp_ok)
     { 
+    HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_SET);
+
         return false;
     }
     return true;
