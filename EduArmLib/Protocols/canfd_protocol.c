@@ -9,29 +9,27 @@
 #include "canfd_protocol.h"
 #include <string.h>
 #include "fdcan.h"
+#include "canfd_defs.h"
 
-#define CAN_COMMAND_QUEUE_LENGTH 4U
-#define CAN_MOTOR_COUNT          6U
-#define CAN_MOTOR_SLOT_SIZE      10U
-#define CAN_MOVE_ALL_SIZE        64U
 
-static FDCAN_TxHeaderTypeDef TxHeader;
-static FDCAN_RxHeaderTypeDef RxHeader;
-static uint8_t RxData[CAN_MOVE_ALL_SIZE];
+#define CAN_RX_QUEUE_LENGTH 8U
 
-static CAN_Command_t command_queue[CAN_COMMAND_QUEUE_LENGTH];
-static volatile uint8_t command_head;
-static volatile uint8_t command_tail;
-static volatile uint8_t command_count;
-static volatile uint8_t stop_pending;
-static volatile uint8_t desactive_motor_pending;
+static uint8_t g_node_addr = CAN_ADDR_RASP;
+
+static CANFD_Frame_t rx_queue[CAN_RX_QUEUE_LENGTH];
+static volatile uint8_t rx_head = 0U;
+static volatile uint8_t rx_tail = 0U;
+static volatile uint8_t rx_count = 0U;
+
+
+
 
 /**
   * @brief  Convert a payload length in bytes into an FDCAN DLC constant.
   * @param  len Payload length in bytes (0 to 64).
   * @retval FDCAN Data Length Code.
   */
-static uint32_t FDCAN_BytesToDLC(uint8_t len)
+static uint32_t BytesToDLC(uint8_t len)
 {
     if (len <= 8U)
     {
@@ -50,130 +48,89 @@ static uint32_t FDCAN_BytesToDLC(uint8_t len)
     if (len <= 48U) return FDCAN_DLC_BYTES_48;
     return FDCAN_DLC_BYTES_64;
 }
-
-/**
-  * @brief  Add a decoded command to the application queue.
-  * @param  queued_command Decoded command.
-  * @retval None
-  */
-static void FDCAN_QueueCommand(const CAN_Command_t *queued_command)
+static uint8_t DLCToBytes(uint32_t dlc)
 {
-    CAN_Command_t *queue_slot = &command_queue[command_head];
-
-    if (command_count == CAN_COMMAND_QUEUE_LENGTH)
+    switch (dlc)
     {
-        /* Preserve the newest command when the application queue is full. */
-        command_tail = (uint8_t)((command_tail + 1U) % CAN_COMMAND_QUEUE_LENGTH);
-        command_count--;
+        case FDCAN_DLC_BYTES_0:  return 0U;
+        case FDCAN_DLC_BYTES_1:  return 1U;
+        case FDCAN_DLC_BYTES_2:  return 2U;
+        case FDCAN_DLC_BYTES_3:  return 3U;
+        case FDCAN_DLC_BYTES_4:  return 4U;
+        case FDCAN_DLC_BYTES_5:  return 5U;
+        case FDCAN_DLC_BYTES_6:  return 6U;
+        case FDCAN_DLC_BYTES_7:  return 7U;
+        case FDCAN_DLC_BYTES_8:  return 8U;
+        case FDCAN_DLC_BYTES_12: return 12U;
+        case FDCAN_DLC_BYTES_16: return 16U;
+        case FDCAN_DLC_BYTES_20: return 20U;
+        case FDCAN_DLC_BYTES_24: return 24U;
+        case FDCAN_DLC_BYTES_32: return 32U;
+        case FDCAN_DLC_BYTES_48: return 48U;
+        case FDCAN_DLC_BYTES_64: return 64U;
+        default:                 return 0U;
     }
-
-    *queue_slot = *queued_command;
-
-    command_head = (uint8_t)((command_head + 1U) % CAN_COMMAND_QUEUE_LENGTH);
-    command_count++;
 }
 
-static uint32_t FDCAN_ReadUint32LE(const uint8_t *data)
-{
-    return ((uint32_t)data[0]) |
-           ((uint32_t)data[1] << 8) |
-           ((uint32_t)data[2] << 16) |
-           ((uint32_t)data[3] << 24);
-}
 
-static int32_t FDCAN_ReadInt32LE(const uint8_t *data)
-{
-    uint32_t value = FDCAN_ReadUint32LE(data);
-
-    if ((value & 0x80000000U) != 0U)
-    {
-        return (int32_t)((int64_t)value - 0x100000000LL);
-    }
-    return (int32_t)value;
-}
-
-static bool FDCAN_MoveSlotIsValid(const uint8_t *slot)
-{
-    return (slot[8] == 0U) && (slot[9] == 0U);
-}
-
-static bool FDCAN_MoveAllPayloadIsValid(const uint8_t *payload)
-{
-    for (uint8_t motor_index = 0U; motor_index < CAN_MOTOR_COUNT; motor_index++)
-    {
-        uint8_t slot_offset = (uint8_t)(motor_index * CAN_MOTOR_SLOT_SIZE);
-        if (!FDCAN_MoveSlotIsValid(&payload[slot_offset]))
-        {
-            return false;
-        }
-    }
-
-    for (uint8_t i = CAN_MOTOR_COUNT * CAN_MOTOR_SLOT_SIZE;
-         i < CAN_MOVE_ALL_SIZE;
-         i++)
-    {
-        if (payload[i] != 0U)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void FDCAN_QueueMove(const uint8_t *slot)
-{
-    CAN_Command_t command = {0};
-
-    command.type = CAN_COMMAND_MOVE;
-    command.angle_mdeg = FDCAN_ReadInt32LE(slot);
-    command.speed_steps_per_second = FDCAN_ReadUint32LE(&slot[4]);
-    FDCAN_QueueCommand(&command);
-}
 
 /**
   * @brief  Configure FDCAN filters, notifications, and start the peripheral.
   * @retval None
   */
-void FDCAN_Init(void)
+void FDCAN_Init(uint8_t node_addr)
 {
     FDCAN_FilterTypeDef filter = {0};
+    uint32_t index;
     uint32_t tdc_offset;
+    g_node_addr = node_addr;
 
-    /* Filter 0: High-Priority Stop & Disable motor -> RX FIFO 1 */
-    filter.IdType       = FDCAN_STANDARD_ID;
-    filter.FilterType   = FDCAN_FILTER_MASK;
-    filter.FilterIndex  = 0U;
-    filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO1_HP;
-    filter.FilterID1    = CAN_FUNC_STOP;
-    filter.FilterID2    = CAN_FUNC_MASK & ~CAN_FUNC_DESACTIVE_MOTOR;
-    if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    const uint32_t starts[] = {
+        CAN_MAKE_ID(CAN_FUNC_STOP, 0U),
+        CAN_MAKE_ID(CAN_FUNC_INIT, 0U),
+        CAN_MAKE_ID(CAN_FUNC_MOVE, 0U),
+        CAN_MAKE_ID(CAN_FUNC_LED, 0U)
+    };
+    const uint32_t ends[] = {
+        CAN_MAKE_ID(CAN_FUNC_DISABLE, CAN_ADDR_BROADCAST),
+        CAN_MAKE_ID(CAN_FUNC_ENABLE, CAN_ADDR_BROADCAST),
+        CAN_MAKE_ID(CAN_FUNC_HOMING, CAN_ADDR_BROADCAST),
+        CAN_MAKE_ID(CAN_FUNC_LED, CAN_ADDR_BROADCAST)
+    };
 
-    /* Filter 1: Move command -> RX FIFO 0 */
-    filter.FilterIndex  = 1U;
-    filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
-    filter.FilterID1    = CAN_FUNC_MOVE_ALL;
-    filter.FilterID2    = CAN_FUNC_MASK;
-    if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) != HAL_OK)
-    {
-        Error_Handler();
-    }
+    // const uint32_t starts[] = {
+    //     0x000U,
+    //     0x000U,
+    //     0x000U,
+    //     0x000U
+    // };
+    // const uint32_t ends[] = {
+    //     0x7FFU,
+    //     0x7FFU,
+    //     0x7FFU,
+    //     0x7FFU
+    // };
 
-    /* Filter 2: LED command -> RX FIFO 0 */
-    filter.FilterIndex  = 2U;
-    filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
-    filter.FilterID1    = CAN_FUNC_LED;
-    filter.FilterID2    = CAN_FUNC_MASK;
-    if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) != HAL_OK)
+
+    filter.IdType = FDCAN_STANDARD_ID;
+    filter.FilterType = FDCAN_FILTER_RANGE;
+    for (index = 0U; index < 4U; index++)
     {
-        Error_Handler();
+        filter.FilterIndex = index;
+        filter.FilterConfig = (index == 0U)
+                            ? FDCAN_FILTER_TO_RXFIFO1_HP
+                            : FDCAN_FILTER_TO_RXFIFO0;
+        filter.FilterID1 = starts[index];
+        filter.FilterID2 = ends[index];
+        if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) != HAL_OK)
+        {
+            Error_Handler();
+        }
     }
 
     /* Reject all non-matching standard/extended frames and remote frames */
     if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1,
-                                     FDCAN_REJECT,
+                                     FDCAN_REJECT, //FDCAN_ACCEPT_IN_RX_FIFO0,
                                      FDCAN_REJECT,
                                      FDCAN_REJECT_REMOTE,
                                      FDCAN_REJECT_REMOTE) != HAL_OK)
@@ -225,9 +182,10 @@ void FDCAN_Init(void)
   */
 HAL_StatusTypeDef FDCAN_Send_Msg(uint32_t std_id, const uint8_t *pData, uint8_t len)
 {
-    uint8_t tx_data[CAN_MOVE_ALL_SIZE] = {0};
+    FDCAN_TxHeaderTypeDef tx_header = {0};
+    uint8_t tx_data[CAN_MAX_PAYLOAD_SIZE] = {0};
 
-    if ((std_id > CAN_STD_ID_MASK) || (len > CAN_MOVE_ALL_SIZE))
+    if ((std_id > CAN_STD_ID_MASK) || (len > CAN_MAX_PAYLOAD_SIZE))
     {
         return HAL_ERROR;
     }
@@ -242,17 +200,17 @@ HAL_StatusTypeDef FDCAN_Send_Msg(uint32_t std_id, const uint8_t *pData, uint8_t 
         memcpy(tx_data, pData, len);
     }
 
-    TxHeader.Identifier = std_id;
-    TxHeader.IdType = FDCAN_STANDARD_ID;
-    TxHeader.TxFrameType = FDCAN_DATA_FRAME;
-    TxHeader.DataLength = FDCAN_BytesToDLC(len);
-    TxHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-    TxHeader.BitRateSwitch = FDCAN_BRS_ON;
-    TxHeader.FDFormat = FDCAN_FD_CAN;
-    TxHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-    TxHeader.MessageMarker = 0U;
+    tx_header.Identifier = std_id;
+    tx_header.IdType = FDCAN_STANDARD_ID;
+    tx_header.TxFrameType = FDCAN_DATA_FRAME;
+    tx_header.DataLength = BytesToDLC(len);
+    tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    tx_header.BitRateSwitch = FDCAN_BRS_ON;
+    tx_header.FDFormat = FDCAN_FD_CAN;
+    tx_header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    tx_header.MessageMarker = 0U;
 
-    return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &TxHeader, tx_data);
+    return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &tx_header, tx_data);
 }
 
 /**
@@ -262,6 +220,9 @@ HAL_StatusTypeDef FDCAN_Send_Msg(uint32_t std_id, const uint8_t *pData, uint8_t 
   */
 void FDCAN_Receive_Msg(uint32_t RxFifo)
 {
+    FDCAN_RxHeaderTypeDef rx_header;
+    uint8_t rx_data[CAN_MAX_PAYLOAD_SIZE];
+
     if ((RxFifo != FDCAN_RX_FIFO0) && (RxFifo != FDCAN_RX_FIFO1))
     {
         return;
@@ -269,115 +230,76 @@ void FDCAN_Receive_Msg(uint32_t RxFifo)
 
     while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, RxFifo) > 0U)
     {
-        if (HAL_FDCAN_GetRxMessage(&hfdcan1, RxFifo, &RxHeader, RxData) != HAL_OK)
+        if (HAL_FDCAN_GetRxMessage(&hfdcan1, RxFifo, &rx_header, rx_data) != HAL_OK)
         {
             return;
         }
 
-        if ((RxHeader.IdType != FDCAN_STANDARD_ID) ||
-            (RxHeader.RxFrameType != FDCAN_DATA_FRAME))
+        if ((rx_header.IdType != FDCAN_STANDARD_ID) ||
+            (rx_header.RxFrameType != FDCAN_DATA_FRAME))
         {
             continue;
         }
 
-        uint32_t address = CAN_GET_ADDR(RxHeader.Identifier);
+        uint8_t address = CAN_GET_ADDR(rx_header.Identifier);
+        uint32_t function = CAN_GET_FUNC(rx_header.Identifier);
         if ((address != CAN_ADDR_BROADCAST) &&
-            ((motor_add == CAN_ADDR_RASP) || (address != motor_add)))
+            ((g_node_addr == CAN_ADDR_RASP) || (address != g_node_addr)))
         {
             continue;
         }
+        uint8_t len = DLCToBytes(rx_header.DataLength);
+        if (len > CAN_MAX_PAYLOAD_SIZE)
+        {
+            len = CAN_MAX_PAYLOAD_SIZE;
+        }
 
-        uint32_t function = RxHeader.Identifier & CAN_FUNC_MASK;
-        if ((function == CAN_FUNC_STOP) &&
-            (RxHeader.DataLength == FDCAN_DLC_BYTES_0))
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+
+       if (rx_count < CAN_RX_QUEUE_LENGTH)
         {
-            command_head = 0U;
-            command_tail = 0U;
-            command_count = 0U;
-            stop_pending = 1U;
+            CANFD_Frame_t *slot = &rx_queue[rx_head];
+            slot->func = function;
+            slot->addr = address;
+            slot->len = len;
+            if (len > 0U)
+            {
+                memcpy(slot->data, rx_data, len);
+            }
+            rx_head = (uint8_t)((rx_head + 1U) % CAN_RX_QUEUE_LENGTH);
+            rx_count++;
         }
-        else if ((function == CAN_FUNC_DESACTIVE_MOTOR) &&
-                 (RxHeader.DataLength == FDCAN_DLC_BYTES_0))
+
+        if (primask == 0U)
         {
-            command_head = 0U;
-            command_tail = 0U;
-            command_count = 0U;
-            desactive_motor_pending = 1U;
-        }
-        else if ((function == CAN_FUNC_MOVE_ALL) &&
-                 (address == CAN_ADDR_BROADCAST) &&
-                 (RxHeader.DataLength == FDCAN_DLC_BYTES_64) &&
-                 (motor_add >= 1U) &&
-                 (motor_add <= CAN_MOTOR_COUNT) &&
-                 FDCAN_MoveAllPayloadIsValid(RxData))
-        {
-            uint8_t slot_offset = (uint8_t)((motor_add - 1U) * CAN_MOTOR_SLOT_SIZE);
-            FDCAN_QueueMove(&RxData[slot_offset]);
-        }
-        else if ((function == CAN_FUNC_MOVE_ALL) &&
-                 (address >= 1U) &&
-                 (address <= CAN_MOTOR_COUNT) &&
-                 (address == motor_add) &&
-                 (RxHeader.DataLength == FDCAN_DLC_BYTES_12) &&
-                 FDCAN_MoveSlotIsValid(RxData) &&
-                 (RxData[10] == 0U) &&
-                 (RxData[11] == 0U))
-        {
-            FDCAN_QueueMove(RxData);
-        }
-        else if ((function == CAN_FUNC_LED) &&
-                 (RxHeader.DataLength == FDCAN_DLC_BYTES_1))
-        {
-            CAN_Command_t command = {0};
-            command.type = CAN_COMMAND_LED;
-            command.led_command = RxData[0];
-            FDCAN_QueueCommand(&command);
+            __enable_irq();
         }
     }
 }
-
 /**
   * @brief  Read the next validated command, prioritizing an emergency stop.
   * @param  command Destination command structure.
   * @retval true A command was read; false when no command is pending.
   */
-bool FDCAN_GetCommand(CAN_Command_t *command)
+bool FDCAN_Next_Frame(CANFD_Frame_t *frame)
 {
-    uint32_t primask;
-    bool command_available = false;
+    bool available = false;
 
-    if (command == NULL)
+    if (frame == NULL)
     {
         return false;
     }
 
-    primask = __get_PRIMASK();
+    uint32_t primask = __get_PRIMASK();
     __disable_irq();
 
-    if (stop_pending != 0U)
+    if (rx_count > 0U)
     {
-        command->type = CAN_COMMAND_STOP;
-        command->angle_mdeg = 0;
-        command->speed_steps_per_second = 0U;
-        command->led_command = 0U;
-        stop_pending = 0U;
-        command_available = true;
-    }
-    else if (desactive_motor_pending != 0U)
-    {
-        command->type = CAN_COMMAND_DESACTIVE_MOTOR;
-        command->angle_mdeg = 0;
-        command->speed_steps_per_second = 0U;
-        command->led_command = 0U;
-        desactive_motor_pending = 0U;
-        command_available = true;
-    }
-    else if (command_count > 0U)
-    {
-        *command = command_queue[command_tail];
-        command_tail = (uint8_t)((command_tail + 1U) % CAN_COMMAND_QUEUE_LENGTH);
-        command_count--;
-        command_available = true;
+        *frame = rx_queue[rx_tail];
+        rx_tail = (uint8_t)((rx_tail + 1U) % CAN_RX_QUEUE_LENGTH);
+        rx_count--;
+        available = true;
     }
 
     if (primask == 0U)
@@ -385,15 +307,9 @@ bool FDCAN_GetCommand(CAN_Command_t *command)
         __enable_irq();
     }
 
-    return command_available;
+    return available;
 }
 
-/**
-  * @brief  Rx FIFO 0 new message callback.
-  * @param  hfdcan      Pointer to FDCAN handle.
-  * @param  RxFifo0ITs  Interrupt flags.
-  * @retval None
-  */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
     if ((hfdcan == &hfdcan1) &&
@@ -403,12 +319,6 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
     }
 }
 
-/**
-  * @brief  Rx FIFO 1 new message callback.
-  * @param  hfdcan      Pointer to FDCAN handle.
-  * @param  RxFifo1ITs  Interrupt flags.
-  * @retval None
-  */
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
 {
     if ((hfdcan == &hfdcan1) &&
@@ -418,12 +328,6 @@ void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
     }
 }
 
-/**
-  * @brief  FDCAN Error Status callback (automatic Bus-Off recovery).
-  * @param  hfdcan         Pointer to FDCAN handle.
-  * @param  ErrorStatusITs Triggered status interrupt flags.
-  * @retval None
-  */
 void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
 {
     if ((hfdcan == &hfdcan1) && ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U))

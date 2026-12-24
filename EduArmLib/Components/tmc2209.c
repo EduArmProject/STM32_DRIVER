@@ -26,7 +26,7 @@
   */
 
 #include "tmc2209.h"
-
+TMC2209_t *tmc2209_driver = NULL;
 
 /**
   * @brief  Calculates the TMC2209 CRC8 checksum.

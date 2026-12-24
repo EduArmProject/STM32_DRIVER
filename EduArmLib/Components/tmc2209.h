@@ -122,7 +122,7 @@ typedef struct {
     bool               overtemp_warning; /**< Overtemperature warning flag. */
 } TMC2209_t;
 
-static TMC2209_t *tmc2209_driver = NULL;
+extern TMC2209_t *tmc2209_driver;
 
 /**
   * @brief  Initializes a TMC2209 driver instance.

@@ -41,7 +41,7 @@ void LED_Off(GPIO_TypeDef *gpio_port, uint16_t gpio_pin);
 	* @param  duration_ms Duration in milliseconds before restoring the initial state.
 	* @retval None.
 	*/
-void LED_Toggle(GPIO_TypeDef *gpio_port, uint16_t gpio_pin, uint32_t duration_ms);
+void LED_Blink(GPIO_TypeDef *gpio_port, uint16_t gpio_pin, uint32_t duration_ms);
 
 /**
 	* @brief  Reads the three DIP switches and returns their active-low address.

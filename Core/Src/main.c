@@ -100,6 +100,20 @@ int main(void)
   MX_USART3_UART_Init();
   MX_CORDIC_Init();
   /* USER CODE BEGIN 2 */
+  // GPIO_InitTypeDef g = {0};
+  // HAL_GPIO_WritePin(GPIOA, GPIO_PIN_12, GPIO_PIN_SET);   /* TXD au repos */
+  // g.Pin = GPIO_PIN_12; g.Mode = GPIO_MODE_OUTPUT_PP;
+  // HAL_GPIO_Init(GPIOA, &g);
+  // g.Pin = GPIO_PIN_11; g.Mode = GPIO_MODE_INPUT;
+  // HAL_GPIO_Init(GPIOA, &g);
+  // HAL_GPIO_WritePin(LED_BLUE_GPIO_Port, LED_BLUE_Pin, GPIO_PIN_SET);
+  // while (1)
+  // {
+  //     if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_11) == GPIO_PIN_RESET)
+  //     {
+  //         HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);
+  //     }
+  // }
   if (Application_Start(&hspi1, &huart3, &htim1) != APP_INIT_OK)
   {
     //HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_SET);

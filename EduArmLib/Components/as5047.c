@@ -322,7 +322,7 @@ void AS5047_Set_Zero(AS5047_t *encoder)
 {
     encoder->zero_raw_angle        = (int16_t)encoder->raw_angle;
     encoder->revolution_count      = 0;
-    encoder->last_raw_angle        = (int32_t)encoder->raw_angle;
+    encoder->last_raw_angle        = 0;
     encoder->multiturn_initialized = true;
 
     encoder->angle_deg             = 0.0f;
